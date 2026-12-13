@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** In-memory wire/semantic tests, NOT real-client gameplay certification. */
 class GameplayTranslationTest {
     static class Harness extends SpecialOuranosSession {
-        Harness(int protocol) { super(protocol, 1001); }
+        Harness(int protocol) { super(protocol, TestBridge.PROTOCOL); }
         @Override public void sendUpstreamPacket(BedrockPacket packet) { }
         @Override public void sendDownstreamPacket(BedrockPacket packet) { }
     }
@@ -56,7 +56,7 @@ class GameplayTranslationTest {
         start.setBlockNetworkIdsHashed(false);
         session.translateClientbound(start);
         var components = new ItemComponentPacket();
-        components.getItems().addAll(ItemTypeDictionary.getInstance(1001).getEntries().entrySet()
+        components.getItems().addAll(ItemTypeDictionary.getInstance(TestBridge.PROTOCOL).getEntries().entrySet()
                 .stream().map(e -> e.getValue().toDefinition(e.getKey())).toList());
         var registry = com.github.blackjack200.ouranos.shaded.protocol.common.SimpleDefinitionRegistry
                 .<com.github.blackjack200.ouranos.shaded.protocol.bedrock.data.definitions.ItemDefinition>builder();
@@ -79,7 +79,7 @@ class GameplayTranslationTest {
             var content = new InventoryContentPacket(); content.setContainerId(7);
             content.setContainerNameData(new FullContainerName(ContainerSlotType.LEVEL_ENTITY, 0));
             content.setStorageItem(ItemData.AIR);
-            content.getContents().add(item(1001, "minecraft:chest", 3));
+            content.getContents().add(item(TestBridge.PROTOCOL, "minecraft:chest", 3));
             var decoded = (InventoryContentPacket) clientbound(session, content);
             assertEquals(7, decoded.getContainerId()); assertEquals(3, decoded.getContents().getFirst().getCount());
             assertEquals(ItemTypeDictionary.getInstance(protocol).fromStringId("minecraft:chest").intValue(),
@@ -93,15 +93,23 @@ class GameplayTranslationTest {
             var session = initialized(protocol);
             var packet = new CraftingDataPacket(); packet.setCleanRecipes(true);
             var uuid = new UUID(0, 42);
-            var ingredients = List.of(ItemDescriptorWithCount.fromItem(item(1001, "minecraft:chest", 1)));
-            var results = List.of(item(1001, "minecraft:crafting_table", 1));
-            packet.getCraftingData().add(ShapedRecipeData.of(CraftingDataType.SHAPED, "test:shaped", 1, 1,
+            var ingredients = List.of(ItemDescriptorWithCount.fromItem(item(TestBridge.PROTOCOL, "minecraft:chest", 1)));
+            var results = List.of(item(TestBridge.PROTOCOL, "minecraft:crafting_table", 1));
+            // A 26.40+ bridge carries recipes in typed lists, exactly as Geyser 2.12 builds them.
+            packet.getShapedData().add(ShapedRecipeData.of(CraftingDataType.SHAPED, "test:shaped", 1, 1,
                     ingredients, results, uuid, "crafting_table", 0, 123));
-            packet.getCraftingData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:shapeless",
+            packet.getShapelessData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:shapeless",
                     ingredients, results, uuid, "crafting_table", 0, 124));
             var decoded = (CraftingDataPacket) clientbound(session, packet);
-            assertEquals(2, decoded.getCraftingData().size(), "Never clear all ordinary recipes");
-            var shaped = (ShapedRecipeData) decoded.getCraftingData().getFirst();
+            var recipes = allRecipes(decoded);
+            assertEquals(2, recipes.size(), "Never clear all ordinary recipes");
+            if (protocol >= 2168) {
+                assertTrue(decoded.getCraftingData().isEmpty());
+                assertEquals(1, decoded.getShapedData().size());
+            } else {
+                assertEquals(2, decoded.getCraftingData().size(), "pre-26.40 clients read the single recipe list");
+            }
+            var shaped = (ShapedRecipeData) recipes.getFirst();
             assertEquals(uuid, shaped.getUuid());
             assertEquals(ItemTypeDictionary.getInstance(protocol).fromStringId("minecraft:crafting_table").intValue(),
                     shaped.getResults().getFirst().getDefinition().getRuntimeId());
@@ -116,17 +124,67 @@ class GameplayTranslationTest {
         var session = initialized(419);
         var packet = new CraftingDataPacket(); packet.setCleanRecipes(true);
         var uuid = new UUID(0, 43);
-        var result = List.of(item(1001, "minecraft:crafting_table", 1));
-        packet.getCraftingData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:valid",
-                List.of(ItemDescriptorWithCount.fromItem(item(1001, "minecraft:chest", 1))),
+        var result = List.of(item(TestBridge.PROTOCOL, "minecraft:crafting_table", 1));
+        packet.getShapelessData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:valid",
+                List.of(ItemDescriptorWithCount.fromItem(item(TestBridge.PROTOCOL, "minecraft:chest", 1))),
                 result, uuid, "crafting_table", 0, 125));
-        packet.getCraftingData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:tag",
+        packet.getShapelessData().add(ShapelessRecipeData.of(CraftingDataType.SHAPELESS, "test:tag",
                 List.of(new ItemDescriptorWithCount(new ItemTagDescriptor("minecraft:planks"), 1)),
                 result, uuid, "crafting_table", 0, 126));
 
         var decoded = (CraftingDataPacket) clientbound(session, packet);
         assertEquals(1, decoded.getCraftingData().size());
         assertEquals("test:valid", ((ShapelessRecipeData) decoded.getCraftingData().getFirst()).getId());
+    }
+
+    static List<RecipeData> allRecipes(CraftingDataPacket packet) {
+        var all = new ArrayList<RecipeData>(packet.getCraftingData());
+        all.addAll(packet.getShapedData()); all.addAll(packet.getShapelessData()); all.addAll(packet.getMultiData());
+        all.addAll(packet.getShapelessUserData()); all.addAll(packet.getShapedChemistryData());
+        all.addAll(packet.getShapelessChemistryData()); all.addAll(packet.getSmithingTransformData());
+        all.addAll(packet.getSmithingTrimData());
+        return all;
+    }
+
+    @TestFactory
+    Stream<DynamicTest> playerListKeepsItsActionAcrossThe2640Split() {
+        return protocols().map(protocol -> DynamicTest.dynamicTest("player list " + protocol, () -> {
+            var session = initialized(protocol);
+            var uuid = new UUID(7, 7);
+            var remove = new PlayerListPacket();
+            var entry = new PlayerListPacket.Entry(uuid);
+            entry.setAction(PlayerListPacket.Action.REMOVE); // the bridge only carries the per-entry action
+            remove.getEntries().add(entry);
+            var decoded = (PlayerListPacket) clientbound(session, remove);
+            assertEquals(1, decoded.getEntries().size());
+            assertEquals(uuid, decoded.getEntries().getFirst().getUuid());
+            if (protocol < 2168) {
+                assertEquals(PlayerListPacket.Action.REMOVE, decoded.getAction());
+            } else {
+                assertEquals(PlayerListPacket.Action.REMOVE, decoded.getEntries().getFirst().getAction());
+            }
+        }));
+    }
+
+    @TestFactory
+    Stream<DynamicTest> scoreboardUpdatesAndRemovalsSurviveThe2640Split() {
+        return protocols().map(protocol -> DynamicTest.dynamicTest("scoreboard " + protocol, () -> {
+            var session = initialized(protocol);
+            var set = new SetScorePacket();
+            set.getInfos().add(new ScoreInfo(5, "sidebar", 42, "line"));
+            var decodedSet = (SetScorePacket) clientbound(session, set);
+            assertEquals(1, decodedSet.getInfos().size());
+            assertEquals(42, decodedSet.getInfos().getFirst().getScore());
+            assertEquals("line", decodedSet.getInfos().getFirst().getName());
+            if (protocol < 2168) assertEquals(SetScorePacket.Action.SET, decodedSet.getAction());
+
+            var remove = new SetScorePacket();
+            remove.getInfos().add(new ScoreInfo(5, "sidebar", 0));
+            var decodedRemove = (SetScorePacket) clientbound(session, remove);
+            assertEquals(1, decodedRemove.getInfos().size());
+            assertEquals(5, decodedRemove.getInfos().getFirst().getScoreboardId());
+            if (protocol < 2168) assertEquals(SetScorePacket.Action.REMOVE, decodedRemove.getAction());
+        }));
     }
 
     @TestFactory
@@ -161,7 +219,7 @@ class GameplayTranslationTest {
             var session = initialized(protocol); var packet = new MobEquipmentPacket();
             packet.setRuntimeEntityId(1); packet.setItem(item(protocol, "minecraft:chest", 2));
             var translated = (MobEquipmentPacket) session.translateServerbound(packet);
-            assertEquals(ItemTypeDictionary.getInstance(1001).fromStringId("minecraft:chest").intValue(),
+            assertEquals(ItemTypeDictionary.getInstance(TestBridge.PROTOCOL).fromStringId("minecraft:chest").intValue(),
                     translated.getItem().getDefinition().getRuntimeId());
             assertEquals(2, translated.getItem().getCount());
         }));
@@ -179,7 +237,7 @@ class GameplayTranslationTest {
             use.setItemInHand(item(protocol, "minecraft:chest", 1));
             input.setItemUseTransaction(use);
             var translated = (PlayerAuthInputPacket) session.translateServerbound(input);
-            assertEquals(ItemTypeDictionary.getInstance(1001).fromStringId("minecraft:chest").intValue(),
+            assertEquals(ItemTypeDictionary.getInstance(TestBridge.PROTOCOL).fromStringId("minecraft:chest").intValue(),
                     translated.getItemUseTransaction().getItemInHand().getDefinition().getRuntimeId());
         }));
     }

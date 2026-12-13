@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'oxy.geyser.reversion'
-version = '1.0.6'
+version = '1.0.7'
 
 java {
     toolchain {
@@ -52,7 +52,7 @@ tasks.register('buildOuranos', Exec) {
         }
     }
     if (System.getProperty('os.name').toLowerCase().contains('windows')) {
-        commandLine 'cmd', '/c', 'gradlew.bat', 'clean', 'shadowJar', '--no-daemon'
+        commandLine 'cmd', '/c', '.\\gradlew.bat', 'clean', 'shadowJar', '--no-daemon'
     } else {
         commandLine './gradlew', 'clean', 'shadowJar', '--no-daemon'
     }
@@ -65,20 +65,21 @@ compileJava.dependsOn buildOuranos
 dependencies {
     correspondingDependencySources 'org.allaymc.stateupdater:common:0.1.1:sources'
     correspondingDependencySources 'org.allaymc.stateupdater:block-updater:1.21.110-R1:sources'
-    correspondingDependencySources 'org.cloudburstmc.protocol:bedrock-codec:3.0.0.Beta12-20260721.182844-29:sources'
-    correspondingDependencySources 'org.cloudburstmc.protocol:common:3.0.0.Beta12-20260721.182844-30:sources'
-    correspondingDependencySources 'org.cloudburstmc.protocol:bedrock-connection:3.0.0.Beta12-20260721.182844-30:sources'
-    compileOnly("org.geysermc.geyser:core:2.11.3-20261006.093555-15") {
+    correspondingDependencySources 'org.cloudburstmc.protocol:bedrock-codec:3.0.0.Beta15-20261129.211426-8:sources'
+    correspondingDependencySources 'org.cloudburstmc.protocol:common:3.0.0.Beta15-20261129.211426-8:sources'
+    correspondingDependencySources 'org.cloudburstmc.protocol:bedrock-connection:3.0.0.Beta15-20261129.211426-8:sources'
+    compileOnly("org.geysermc.geyser:core:2.12.2-20261210.095439-8") {
         exclude group: "com.google.code.gson", module: "gson"
     }
-    // Geyser provides this at runtime; the extension directly uses its listener options.
-    compileOnly("org.cloudburstmc.netty:netty-transport-raknet:1.1.0.CR1-20260820.174333-6")
+    // Geyser provides this at runtime; used only to widen RakNet versions for pre-1.19.30 clients.
+    compileOnly("org.cloudburstmc.netty:netty-transport-raknet:2.0.0.CR6-20261203.181844-28")
+    testImplementation("org.cloudburstmc.netty:netty-transport-raknet:2.0.0.CR6-20261203.181844-28")
     compileOnly("org.projectlombok:lombok:1.18.36")
     annotationProcessor("org.projectlombok:lombok:1.18.36")
 
     // Use Ouranos shadowJar from submodule build output
     implementation(files("build/ouranos-src/build/libs/ouranos-1.0-all.jar"))
-    testImplementation("org.geysermc.geyser:core:2.11.3-20261006.093555-15")
+    testImplementation("org.geysermc.geyser:core:2.12.2-20261210.095439-8")
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -137,6 +138,13 @@ tasks.named('test') {
     testLogging { events 'failed', 'skipped'; exceptionFormat 'full' }
     if (project.hasProperty('integrationPort')) {
         systemProperty 'reversion.integration.port', project.property('integrationPort')
+    }
+    // Opt-in loopback join test against a locally running proxy stack, e.g. -PjoinPort=19132.
+    ['joinPort': 'reversion.join.port', 'joinHost': 'reversion.join.host',
+     'joinProtocols': 'reversion.join.protocols', 'joinStayMillis': 'reversion.join.stayMillis'].each { key, name ->
+        if (project.hasProperty(key)) {
+            systemProperty name, project.property(key)
+        }
     }
 }
 

@@ -1,43 +1,42 @@
 package oxy.geyser.reversion.util;
 
-import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.UpstreamSession;
 import oxy.geyser.reversion.GeyserReversion;
-import oxy.geyser.reversion.handler.TranslatorPacketHandler;
 import oxy.geyser.reversion.handler.TranslatorSendListener;
+import oxy.geyser.reversion.session.GeyserTranslatedUser;
 
 import java.lang.reflect.Field;
 
-public class GeyserUtil {
-    public static void hook(final GeyserSession session) {
+/** Installs the translating upstream for a legacy session. */
+public final class GeyserUtil {
+    private static final Field UPSTREAM = findUpstreamField();
+
+    private GeyserUtil() { }
+
+    public static void hook(final GeyserSession session, final GeyserTranslatedUser user) {
         try {
-            injectCloudburstUpstream(session, findCloudburstSession(session));
-        } catch (Exception e) {
-            if (GeyserReversion.CONFIG.debugMode()) {
-                GeyserReversion.LOGGER.severe("Failed to hook translated upstream session", e);
+            if (UPSTREAM == null) {
+                throw new IllegalStateException("GeyserSession has no UpstreamSession field");
             }
+            UpstreamSession current = (UpstreamSession) UPSTREAM.get(session);
+            if (current instanceof TranslatorSendListener) {
+                return;
+            }
+            UPSTREAM.set(session, new TranslatorSendListener(user, current.getSession(), current));
+        } catch (Throwable e) {
+            GeyserReversion.LOGGER.error("Failed to hook a translated Bedrock session; disconnecting it.", e);
             session.disconnect("Failed to hook into cloudburst session!");
         }
     }
 
-    private static void injectCloudburstUpstream(final GeyserSession session, final BedrockServerSession downstream) throws Exception {
-        final Field upstream = GeyserSession.class.getDeclaredField("upstream");
-        upstream.setAccessible(true);
-
-        final TranslatorPacketHandler handler = (TranslatorPacketHandler) downstream.getPacketHandler();
-        if (handler.getUser() == null) {
-            return;
+    private static Field findUpstreamField() {
+        for (Field field : GeyserSession.class.getDeclaredFields()) {
+            if (field.getType() == UpstreamSession.class) {
+                field.setAccessible(true);
+                return field;
+            }
         }
-        upstream.set(session, new TranslatorSendListener(handler.getUser(), downstream, (UpstreamSession) upstream.get(session)));
-    }
-
-    private static BedrockServerSession findCloudburstSession(final GeyserSession connection) throws Exception {
-        final Field upstream = GeyserSession.class.getDeclaredField("upstream");
-        upstream.setAccessible(true);
-        final Object session = upstream.get(connection);
-        final Field field = UpstreamSession.class.getDeclaredField("session");
-        field.setAccessible(true);
-        return (BedrockServerSession) field.get(session);
+        return null;
     }
 }

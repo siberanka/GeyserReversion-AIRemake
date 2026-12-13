@@ -35,13 +35,48 @@ class CodecRegressionTest {
     }
 
     @Test
-    void bridgeIsActuallySupportedByGeyser() {
+    void bridgeIsTheLowestCodecSharedWithGeyser() {
         var bridge = BridgeCodecSelector.select(DuplicatedProtocolInfo.getPacketCodecs(),
-                protocol -> GameProtocol.getBedrockCodec(protocol) != null);
-        assertEquals(1001, bridge.getProtocolVersion());
+                protocol -> GameProtocol.getBedrockCodec(protocol) != null,
+                protocol -> ProtocolInfo.getPacketCodec(protocol) != null);
+        assertEquals(2168, bridge.getProtocolVersion());
+        assertEquals(TestBridge.PROTOCOL, bridge.getProtocolVersion());
+        int lowestNative = GameProtocol.SUPPORTED_BEDROCK_PROTOCOLS.intStream().min().orElseThrow();
+        assertEquals(lowestNative, bridge.getProtocolVersion(), "Geyser's oldest protocol must be the bridge");
         assertThrows(IllegalStateException.class, () -> BridgeCodecSelector.select(
                 DuplicatedProtocolInfo.getPacketCodecs(), protocol -> false));
         assertThrows(IllegalStateException.class, () -> BridgeCodecSelector.select(List.of(), protocol -> true));
+    }
+
+    @Test
+    void bridgeMovesUpWhenGeyserDropsItsOldestProtocols() {
+        // Simulates a future Geyser that only serves 26.60 and 26.70.
+        var bridge = BridgeCodecSelector.select(DuplicatedProtocolInfo.getPacketCodecs(),
+                protocol -> protocol == 2225 || protocol == 2259 || protocol == 9999, protocol -> true);
+        assertEquals(2225, bridge.getProtocolVersion());
+        // A protocol the shaded translator does not know is never chosen.
+        var withoutTranslator = BridgeCodecSelector.select(DuplicatedProtocolInfo.getPacketCodecs(),
+                protocol -> protocol >= 2168, protocol -> protocol != 2168);
+        assertEquals(2169, withoutTranslator.getProtocolVersion());
+        // Only unknown protocols: fail closed instead of aliasing.
+        assertThrows(IllegalStateException.class, () -> BridgeCodecSelector.select(
+                DuplicatedProtocolInfo.getPacketCodecs(), protocol -> protocol > 9000, protocol -> true));
+    }
+
+    @Test
+    void everyGeyserProtocolHasAGenuineCodecInBothCatalogs() {
+        GameProtocol.SUPPORTED_BEDROCK_PROTOCOLS.forEach(protocol -> {
+            assertNotNull(DuplicatedProtocolInfo.getPacketCodec(protocol), "extension catalog lacks " + protocol);
+            assertNotNull(ProtocolInfo.getPacketCodec(protocol), "Ouranos catalog lacks " + protocol);
+        });
+    }
+
+    @Test
+    void ambiguousBridgeProtocolIsNeverTranslatedAsAClient() {
+        assertFalse(DuplicatedProtocolInfo.isTranslatableClient(2168));
+        assertTrue(DuplicatedProtocolInfo.isTranslatableClient(1001));
+        assertTrue(DuplicatedProtocolInfo.isTranslatableClient(729));
+        assertFalse(DuplicatedProtocolInfo.isTranslatableClient(354));
     }
 
     @TestFactory

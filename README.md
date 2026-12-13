@@ -1,23 +1,29 @@
 # GeyserReversion
 
 Backward Bedrock protocol translation for Geyser, maintained as a public fork
-by **siberanka**. October 2026 compatibility update: **1.0.6 (experimental)**.
+by **siberanka**. December 2026 compatibility update: **1.0.7 (experimental)**.
 
 [GitLab](https://gitlab.com/siberanka/GeyserReversion-AIRemake) ·
 [GitHub backup](https://github.com/siberanka/GeyserReversion-AIRemake) ·
 [Compatibility and limitations](docs/COMPATIBILITY.md) ·
-[Local validation report](docs/VALIDATION-2026-10.md)
+[Local validation report](docs/VALIDATION-2026-12.md)
 
-Geyser natively handles Bedrock **26.30–26.52**. GeyserReversion extends the
-experimental legacy route down to **1.12**, including Bedrock **26.0–26.23**,
-through a shared **1001 / 26.30** bridge. A registered codec does not guarantee
-perfect gameplay; read the support matrix before production deployment.
+Geyser 2.12.2 natively handles Bedrock **26.40–26.70**. GeyserReversion extends
+the experimental legacy route down to **1.12**, including Bedrock **26.0–26.34**,
+through the oldest codec it shares with Geyser (currently **2168 / 26.40**). A
+registered codec does not guarantee perfect gameplay; read the support matrix
+before production deployment.
 
 ## Installation
 
-Use Java 21+, Geyser **2.11.3 build 1249**, and, for Floodgate authentication,
+Use Java 21+, Geyser **2.12.2 build 1333**, and, for Floodgate authentication,
 Floodgate **2.2.5 build 141**. Place only the `-all.jar` in Geyser's
-`extensions/` directory and restart. Configure authentication in Geyser and
+`extensions/` directory and restart.
+
+Legacy clients connect over RakNet. Geyser 2.12 only offers RakNet with
+`bedrock.transport: both`, which also needs a separate `bedrock.webrtc-port`
+for NetherNet. With `transport: nethernet` the extension stays loaded but logs
+that clients older than 26.40 cannot reach the server. Configure authentication in Geyser and
 Floodgate; this extension preserves the existing configuration schema and does
 not add a separate login setting.
 
@@ -43,7 +49,9 @@ The build applies reviewed patches to an isolated `build/ouranos-src/` copy;
 it never edits the Ouranos submodule or an existing JAR. The exhaustive palette
 matrix may use up to 3 GB of heap. No CI, GitHub Actions or GitLab runners are
 required. For live loopback negotiation, start a local Geyser instance and run
-tests with `-PintegrationPort=<local-port>`.
+tests with `-PintegrationPort=<local-port>`. For full loopback joins through a
+local proxy stack (Geyser with `validate-bedrock-login: false`), run the
+`LocalBedrockJoinTest` with `-PjoinPort=<bedrock-port>`.
 
 Download both the plugin and matching `corresponding-source` release asset.
 The source archive expands nested submodules and includes exact dependency
@@ -56,7 +64,8 @@ source-offer requirements. Server operators must prominently offer users the
 matching free source link, including their own modifications.
 
 Original work: **oxy / oryxel1**, **AnarchadiaMC**, **Blackjack200** and their
-contributors. Copied GeyserMC and ViaProxy notices remain intact. Inspired by
+contributors. The ViaProxy notice remains intact; GeyserMC notices of earlier
+releases remain in history. Inspired by
 bundabrg/GeyserReversion; this is a different implementation.
 
 See [upstream attribution](UPSTREAM_ATTRIBUTION.md),

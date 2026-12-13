@@ -22,7 +22,10 @@ public class RegistryUtil {
             user.getCloudburstServerCodecHelper().setItemDefinitions(itemDefinitions);
             user.getCloudburstClientCodecHelper().setItemDefinitions(new OtherItemTypeDictionaryRegistry(itemDefinitions, user.getProtocolId()));
 
-            user.getSession().getUpstream().getCodecHelper().setItemDefinitions(user.getCloudburstClientCodecHelper().getItemDefinitions());
+            if (user.getSession() != null) {
+                // The wire codec writes the client's runtime IDs from here on.
+                user.getSession().getUpstream().getCodecHelper().setItemDefinitions(user.getCloudburstClientCodecHelper().getItemDefinitions());
+            }
         }
 
         {

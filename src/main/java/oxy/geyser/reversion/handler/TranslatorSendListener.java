@@ -7,15 +7,28 @@ import lombok.NonNull;
 import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ItemComponentPacket;
+import org.cloudburstmc.protocol.bedrock.packet.NetworkSettingsPacket;
+import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.geysermc.geyser.session.UpstreamSession;
 import oxy.geyser.reversion.GeyserReversion;
 import oxy.geyser.reversion.session.GeyserTranslatedUser;
 import oxy.geyser.reversion.util.RegistryUtil;
 
+import java.util.ArrayDeque;
+import java.util.Queue;
+
+/**
+ * Geyser's upstream for a legacy client: every clientbound packet Geyser writes for the bridge protocol is translated
+ * to the client's protocol before it reaches the wire.
+ */
 public final class TranslatorSendListener extends UpstreamSession {
+    /** Bedrock 1.19.30: the first protocol that requests network settings before logging in. */
+    private static final int LEGACY_LOGIN_PROTOCOL = 554;
     private final GeyserTranslatedUser user;
     private final UpstreamSession oldSession;
-    private final oxy.geyser.reversion.util.TranslationFailures failures = new oxy.geyser.reversion.util.TranslationFailures();
+    private Queue<BedrockPacket> postStartGamePackets = new ArrayDeque<>();
+    /** Geyser selects the bridge codec during login; until the game starts, re-check the wire codec on each send. */
+    private volatile boolean codecSettled;
 
     public TranslatorSendListener(GeyserTranslatedUser user, BedrockServerSession session, UpstreamSession oldSession) {
         super(session);
@@ -30,35 +43,84 @@ public final class TranslatorSendListener extends UpstreamSession {
 
     @Override
     public void sendPacket(@NonNull BedrockPacket packet) {
-        if (packet instanceof ItemComponentPacket) {
-            RegistryUtil.onItemComponent(this.user, (ItemComponentPacket) packet);
+        final BedrockPacket translated = this.prepare(packet);
+        if (translated != null) {
+            super.sendPacket(translated);
         }
-
-        if (this.user != null) {
-            final BedrockPacket translated = this.translate(packet);
-            if (translated != null) {
-                super.sendPacket(translated);
-            }
-            return;
-        }
-
-        super.sendPacket(packet);
     }
 
     @Override
     public void sendPacketImmediately(@NonNull BedrockPacket packet) {
+        final BedrockPacket translated = this.prepare(packet);
+        if (translated != null) {
+            super.sendPacketImmediately(translated);
+        }
+    }
+
+    /** Geyser's implementation writes queued packets straight to the session, which would bypass translation. */
+    @Override
+    public synchronized void queuePostStartGamePacket(BedrockPacket packet) {
+        if (this.postStartGamePackets == null) {
+            this.sendPacket(packet);
+            return;
+        }
+        this.postStartGamePackets.add(packet);
+    }
+
+    @Override
+    public synchronized void sendPostStartGamePackets() {
+        if (this.isClosed() || this.postStartGamePackets == null) {
+            return;
+        }
+        BedrockPacket packet;
+        while ((packet = this.postStartGamePackets.poll()) != null) {
+            this.sendPacket(packet);
+        }
+        this.postStartGamePackets = null;
+    }
+
+    private BedrockPacket prepare(BedrockPacket packet) {
+        if (this.isClosed()) {
+            return null;
+        }
+        if (packet instanceof NetworkSettingsPacket && this.user.getProtocolId() < LEGACY_LOGIN_PROTOCOL) {
+            // Geyser answers the synthesized settings request; clients before 1.19.30 never asked for it.
+            return null;
+        }
+        if (!this.codecSettled) {
+            this.ensureClientCodec();
+            if (packet instanceof StartGamePacket) {
+                this.codecSettled = true;
+                this.adoptClientRegistries();
+            }
+        }
         if (packet instanceof ItemComponentPacket components) {
             RegistryUtil.onItemComponent(this.user, components);
         }
-        if (this.user != null) {
-            final BedrockPacket translated = this.translate(packet);
-            if (translated != null) {
-                super.sendPacketImmediately(translated);
-            }
-            return;
-        }
+        TranslatingPacketHandler.wrap(this.user.getSession(), this.user);
+        return this.translate(packet);
+    }
 
-        super.sendPacketImmediately(packet);
+    /**
+     * Geyser's {@code startGame()} installs its bridge-protocol item and block registries on the wire codec right
+     * before StartGame. The wire carries the client's protocol, and translated packets reference the client's
+     * definitions, so the client-side registries take their place (otherwise e.g. entity metadata holding a block
+     * fails to encode and the session is closed).
+     */
+    private void adoptClientRegistries() {
+        ItemComponentPacket definitions = new ItemComponentPacket();
+        if (this.user.getSession() != null && this.user.getSession().getItemMappings() != null) {
+            definitions.getItems().addAll(this.user.getSession().getItemMappings().getItemDefinitions().values());
+            RegistryUtil.onItemComponent(this.user, definitions);
+        }
+        this.getCodecHelper().setBlockDefinitions(this.user.getCloudburstClientCodecHelper().getBlockDefinitions());
+    }
+
+    private void ensureClientCodec() {
+        BedrockServerSession session = this.getSession();
+        if (session.getCodec() != this.user.getCloudburstClientCodec()) {
+            session.setCodec(this.user.getCloudburstClientCodec());
+        }
     }
 
     private BedrockPacket translate(BedrockPacket packet) {
@@ -74,7 +136,7 @@ public final class TranslatorSendListener extends UpstreamSession {
 
             return this.user.decodeClient(output, newId);
         } catch (Exception exception) {
-            failures.report(user.getSession(), packet, "clientbound", exception);
+            this.user.getFailures().report(this.user.getSession(), packet, "clientbound", exception);
         } finally {
             input.release();
             output.release();
@@ -85,6 +147,6 @@ public final class TranslatorSendListener extends UpstreamSession {
 
     @Override
     public int getProtocolVersion() {
-        return this.user == null ? super.getProtocolVersion() : GeyserReversion.BRIDGE_GEYSER_CODEC.getProtocolVersion();
+        return GeyserReversion.BRIDGE_GEYSER_CODEC.getProtocolVersion();
     }
 }

@@ -57,6 +57,11 @@ import org.cloudburstmc.protocol.bedrock.codec.v924.Bedrock_v924;
 import org.cloudburstmc.protocol.bedrock.codec.v944.Bedrock_v944;
 import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975;
 import org.cloudburstmc.protocol.bedrock.codec.v1001.Bedrock_v1001;
+import org.cloudburstmc.protocol.bedrock.codec.v2168.Bedrock_v2168_hotfix4;
+import org.cloudburstmc.protocol.bedrock.codec.v2169.Bedrock_v2169;
+import org.cloudburstmc.protocol.bedrock.codec.v2193.Bedrock_v2193;
+import org.cloudburstmc.protocol.bedrock.codec.v2225.Bedrock_v2225;
+import org.cloudburstmc.protocol.bedrock.codec.v2259.Bedrock_v2259;
 
 import java.util.Collections;
 import java.util.Set;
@@ -76,6 +81,17 @@ public class DuplicatedProtocolInfo {
         return null;
     }
 
+    /**
+     * Protocols that are only ever used as a bridge target, never translated as a client. Protocol 2168 covers two
+     * wire formats (26.40-26.43 and the 26.44 hotfix) that cannot be told apart before login.
+     */
+    private static final Set<Integer> BRIDGE_ONLY_PROTOCOLS = Set.of(2168);
+
+    /** Whether a client announcing this protocol can be translated when Geyser does not serve it natively. */
+    public static boolean isTranslatableClient(int protocolVersion) {
+        return !BRIDGE_ONLY_PROTOCOLS.contains(protocolVersion) && getPacketCodec(protocolVersion) != null;
+    }
+
     public static void addPacketCodec(BedrockCodec packetCodec) {
         PACKET_CODECS.add(oxy.geyser.reversion.util.CodecUtil.rebuildCodec(packetCodec));
     }
@@ -85,7 +101,16 @@ public class DuplicatedProtocolInfo {
     }
 
     static {
-        // Modern clients are passed through to Geyser; 1001 is our shared bridge.
+        // Bridge targets. Clients on these protocols are served natively by Geyser and are never translated;
+        // the lowest one the installed Geyser still supports carries translated legacy clients.
+        // Must stay identical to the patched Ouranos catalog (CodecRegressionTest enforces this).
+        addPacketCodec(Bedrock_v2259.CODEC);
+        addPacketCodec(Bedrock_v2225.CODEC);
+        addPacketCodec(Bedrock_v2193.CODEC);
+        addPacketCodec(Bedrock_v2169.CODEC);
+        addPacketCodec(Bedrock_v2168_hotfix4.CODEC);
+
+        // 26.0-26.34: legacy since Geyser 2.12 dropped protocol 1001.
         addPacketCodec(Bedrock_v1001.CODEC);
         addPacketCodec(Bedrock_v975.CODEC);
         addPacketCodec(Bedrock_v944.CODEC);

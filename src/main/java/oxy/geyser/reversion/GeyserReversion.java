@@ -1,63 +1,61 @@
 package oxy.geyser.reversion;
 
+import com.github.blackjack200.ouranos.ProtocolInfo;
 import com.github.blackjack200.ouranos.shaded.protocol.bedrock.codec.v575.Bedrock_v575;
-import io.netty.bootstrap.ServerBootstrap;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelFuture;
-import io.netty.channel.ChannelFutureListener;
-import io.netty.channel.EventLoopGroup;
-import io.netty.util.NettyRuntime;
-import io.netty.util.concurrent.DefaultThreadFactory;
-import io.netty.util.internal.SystemPropertyUtil;
-import lombok.SneakyThrows;
 import net.lenni0451.classtransform.TransformerManager;
+import net.lenni0451.classtransform.utils.FailStrategy;
 import net.lenni0451.reflect.Agents;
-import org.cloudburstmc.netty.channel.raknet.RakChannelFactory;
-import org.cloudburstmc.netty.channel.raknet.config.DefaultRakServerThrottle;
-import org.cloudburstmc.netty.channel.raknet.config.RakChannelOption;
-import org.cloudburstmc.netty.channel.raknet.config.RakServerCookieMode;
-import org.cloudburstmc.netty.handler.codec.raknet.server.RakServerOfflineHandler;
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec;
-import org.cloudburstmc.protocol.bedrock.codec.v1001.Bedrock_v1001;
+import org.cloudburstmc.protocol.bedrock.codec.v2168.Bedrock_v2168_hotfix4;
 import org.geysermc.event.subscribe.Subscribe;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.api.event.lifecycle.GeyserPostInitializeEvent;
+import org.geysermc.geyser.api.event.lifecycle.GeyserPostReloadEvent;
 import org.geysermc.geyser.api.event.lifecycle.GeyserPreInitializeEvent;
 import org.geysermc.geyser.api.extension.Extension;
 import org.geysermc.geyser.api.extension.ExtensionLogger;
 import org.geysermc.geyser.configuration.GeyserConfig;
 import org.geysermc.geyser.network.bedrock.GameProtocol;
-import org.geysermc.geyser.network.BedrockPingHandler;
-import org.geysermc.geyser.network.RaknetServer;
-import org.geysermc.geyser.network.bedrock.raknet.Bootstraps;
-import org.geysermc.geyser.network.bedrock.raknet.RakConnectionRequestHandler;
-import org.geysermc.geyser.network.bedrock.raknet.RakPingHandler;
-import org.geysermc.mcprotocollib.network.helper.TransportHelper;
 import oxy.geyser.reversion.config.Config;
 import oxy.geyser.reversion.config.ConfigLoader;
-import oxy.geyser.reversion.handler.init.TranslatorServerInitializer;
+import oxy.geyser.reversion.handler.SessionInstaller;
 import oxy.geyser.reversion.transformer.BaseBedrockCodecHelperTransformer;
+import oxy.geyser.reversion.transformer.GeyserServerInitializerTransformer;
+import oxy.geyser.reversion.util.BridgeCodecSelector;
+import oxy.geyser.reversion.util.BridgeMappingAudit;
 import oxy.geyser.reversion.util.ClassLoaderPriorityUtil;
 import oxy.geyser.reversion.util.CodecUtil;
 import oxy.geyser.reversion.util.GeyserExtensionClassProvider;
+import oxy.geyser.reversion.util.LegacyRakNetSupport;
 
-import java.lang.reflect.Field;
-import java.net.InetSocketAddress;
+import java.util.function.Consumer;
 
-import static org.cloudburstmc.netty.channel.raknet.RakConstants.DEFAULT_GLOBAL_PACKET_LIMIT;
-import static org.cloudburstmc.netty.channel.raknet.RakConstants.DEFAULT_PACKET_LIMIT;
-
-public class GeyserReversion implements Extension {
+/**
+ * Entry point. Implements {@link Consumer} only so the transport-independent session hook (inlined into Geyser's
+ * class loader) can hand new Bedrock sessions to the extension without seeing its classes.
+ */
+public class GeyserReversion implements Extension, Consumer<Object> {
+    static final String SESSION_INITIALIZER = "org.geysermc.geyser.network.GeyserServerInitializer";
+    static final String CODEC_HELPER = "org.cloudburstmc.protocol.bedrock.codec.BaseBedrockCodecHelper";
 
     public static ExtensionLogger LOGGER;
 
-    public static BedrockCodec BRIDGE_GEYSER_CODEC = CodecUtil.rebuildCodec(Bedrock_v1001.CODEC);
-
-    private static final TransportHelper.TransportType TRANSPORT = TransportHelper.TRANSPORT_TYPE;
+    public static BedrockCodec BRIDGE_GEYSER_CODEC = CodecUtil.rebuildCodec(Bedrock_v2168_hotfix4.CODEC);
 
     public static Config CONFIG;
 
+    /** The codec helper transformer failed: clients before 1.19.50 cannot be supported. */
     public static boolean INJECTION_FAILED = false;
+
+    /** Whether {@code GeyserServerInitializer#initSession} offers new sessions to this extension. */
+    private static volatile boolean SESSION_HOOK_INSTALLED = false;
+    private static volatile boolean CODEC_HELPER_PATCHED = false;
+
+    private static volatile boolean TRANSLATION_READY = false;
+
+    public static boolean isTranslationReady() {
+        return TRANSLATION_READY;
+    }
 
     @Subscribe
     public void onGeyserPreInitializeEvent(GeyserPreInitializeEvent event) {
@@ -65,143 +63,101 @@ public class GeyserReversion implements Extension {
         ClassLoaderPriorityUtil.loadOverridingJars(this);
         try {
             TransformerManager transformerManager = new TransformerManager(new GeyserExtensionClassProvider());
+            // Never terminate the server because a Geyser class changed shape; leave that class untouched instead.
+            transformerManager.setFailStrategy(FailStrategy.CANCEL);
+            transformerManager.addPostTransformConsumer((className, bytecode) -> {
+                String name = className.replace('/', '.');
+                if (SESSION_INITIALIZER.equals(name)) {
+                    SESSION_HOOK_INSTALLED = true;
+                } else if (CODEC_HELPER.equals(name)) {
+                    CODEC_HELPER_PATCHED = true;
+                }
+            });
             transformerManager.addTransformer(BaseBedrockCodecHelperTransformer.class.getName());
+            transformerManager.addTransformer(GeyserServerInitializerTransformer.class.getName());
+            // Load the target first so it is retransformed rather than transformed while being defined.
+            Class.forName(SESSION_INITIALIZER, false, GeyserImpl.class.getClassLoader());
+            Class.forName(CODEC_HELPER, false, GeyserImpl.class.getClassLoader());
             transformerManager.hookInstrumentation(Agents.getInstrumentation());
-        } catch (Exception e) {
+        } catch (Throwable e) {
             INJECTION_FAILED = true;
-            throw new RuntimeException("CODE INJECTION FAILED! ANY VERSION BELOW " + Bedrock_v575.CODEC.getMinecraftVersion() + " WILL NOT BE SUPPORTED!", e);
+            LOGGER.error("Code injection failed. Legacy Bedrock translation is disabled; native clients are unaffected. "
+                    + "Versions below " + Bedrock_v575.CODEC.getMinecraftVersion() + " would need it in any case.", e);
         }
-
-//        try {
-//            Class.forName("org.geysermc.geyser.configuration.GeyserConfig");
-//        } catch (ClassNotFoundException ignored) {
-//            event.extensionManager().disable(this);
-//            throw new RuntimeException("YOUR GEYSER VERSION IS OUTDATED AND NO LONGER SUPPORTED, PLEASE UPDATE!");
-//        }
     }
 
-    @SneakyThrows
     @Subscribe
     public void onGeyserPostInitializeEvent(GeyserPostInitializeEvent event) {
-        CONFIG = ConfigLoader.load(this, GeyserReversion.class, Config.class);
+        this.enable();
+    }
+
+    @Subscribe
+    public void onGeyserPostReloadEvent(GeyserPostReloadEvent event) {
+        // Geyser recreated its listeners and may have reloaded mappings.
+        this.enable();
+    }
+
+    private synchronized void enable() {
+        TRANSLATION_READY = false;
+        try {
+            CONFIG = ConfigLoader.load(this, GeyserReversion.class, Config.class);
+        } catch (Exception e) {
+            LOGGER.error("Could not load config.yml; legacy Bedrock translation is disabled.", e);
+            return;
+        }
+
+        if (!CODEC_HELPER_PATCHED && !INJECTION_FAILED) {
+            INJECTION_FAILED = true;
+            LOGGER.warning("The Bedrock codec helper could not be patched; versions below "
+                    + Bedrock_v575.CODEC.getMinecraftVersion() + " will be refused.");
+        }
+        if (!SESSION_HOOK_INSTALLED) {
+            LOGGER.error("The Bedrock session hook could not be installed. Legacy Bedrock translation is disabled; "
+                    + "native clients are unaffected. Check that this Geyser build is supported by this extension.");
+            return;
+        }
+
+        final BedrockCodec bridge;
+        try {
+            bridge = resolveBridgeCodec();
+            int verifiedItems = BridgeMappingAudit.verifyItems(bridge.getProtocolVersion());
+            LOGGER.info("Verified " + verifiedItems + " vanilla bridge item runtime IDs against Geyser mappings.");
+            int verifiedBlocks = BridgeMappingAudit.verifyBlocks(bridge.getProtocolVersion());
+            LOGGER.info("Verified " + verifiedBlocks + " bridge block runtime states against Geyser mappings.");
+        } catch (RuntimeException e) {
+            // Fail safe: never alias mismatching mappings. Native clients keep working.
+            LOGGER.error("Legacy Bedrock translation is disabled: " + e.getMessage());
+            return;
+        }
+        BRIDGE_GEYSER_CODEC = bridge;
+        LOGGER.info("Using Bedrock bridge codec " + bridge.getMinecraftVersion()
+                + " (" + bridge.getProtocolVersion() + ") for translated clients.");
 
         final GeyserImpl geyser = GeyserImpl.getInstance();
-        BRIDGE_GEYSER_CODEC = resolveBridgeCodec();
-        int verifiedItems = oxy.geyser.reversion.util.BridgeMappingAudit.verifyItems(BRIDGE_GEYSER_CODEC.getProtocolVersion());
-        LOGGER.info("Verified " + verifiedItems + " vanilla bridge item runtime IDs against Geyser mappings.");
-        int verifiedBlocks = oxy.geyser.reversion.util.BridgeMappingAudit.verifyBlocks(BRIDGE_GEYSER_CODEC.getProtocolVersion());
-        LOGGER.info("Verified " + verifiedBlocks + " bridge block runtime states against Geyser mappings.");
-        LOGGER.info("Using Bedrock bridge codec " + BRIDGE_GEYSER_CODEC.getMinecraftVersion()
-                + " (" + BRIDGE_GEYSER_CODEC.getProtocolVersion() + ") for translated clients.");
-        // Restart Geyser's Bedrock listener so translated sessions use our packet handler.
-        geyser.getGeyserServer().shutdown();
-
-        Integer bedrockThreadCount = Integer.getInteger("Geyser.BedrockNetworkThreads");
-        if (bedrockThreadCount == null) {
-            // Copy the code from Netty's default thread count fallback
-            bedrockThreadCount = Math.max(1, SystemPropertyUtil.getInt("io.netty.eventLoopThreads", NettyRuntime.availableProcessors() * 2));
+        final GeyserConfig.BedrockConfig bedrock = geyser.config().bedrock();
+        if (bedrock.transport().raknet()) {
+            LegacyRakNetSupport.enable(geyser);
+        } else {
+            LOGGER.warning("Geyser's Bedrock transport is \"" + bedrock.transport().name().toLowerCase(java.util.Locale.ROOT)
+                    + "\": only NetherNet is listening. Bedrock clients older than "
+                    + GameProtocol.getAllSupportedBedrockVersions().split(",")[0].trim()
+                    + " connect over RakNet, so they cannot reach this server. Set bedrock.transport to \"both\" "
+                    + "with a separate bedrock.webrtc-port to serve them.");
         }
-
-        final RaknetServer raknetServer = geyser.getGeyserServer();
-        final Field listenCountField = RaknetServer.class.getDeclaredField("listenCount");
-        listenCountField.setAccessible(true);
-        final int listenCount = (int) listenCountField.get(raknetServer);
-        final EventLoopGroup group = TRANSPORT.eventLoopGroupFactory().apply(listenCount, new DefaultThreadFactory("GeyserServer", true));
-        final EventLoopGroup childGroup = TRANSPORT.eventLoopGroupFactory().apply(bedrockThreadCount, new DefaultThreadFactory("GeyserServerChild", true));
-
-        int rakPacketLimit = positivePropOrDefault("Geyser.RakPacketLimit", DEFAULT_PACKET_LIMIT);
-        int rakGlobalPacketLimit = positivePropOrDefault("Geyser.RakGlobalPacketLimit", DEFAULT_GLOBAL_PACKET_LIMIT);
-        boolean rakSendCookie = Boolean.parseBoolean(System.getProperty("Geyser.RakSendCookie", "true"));
-        int maxConnectionsPerAddress = positivePropOrDefault("Geyser.MaxConnectionsPerAddress", 10);
-        boolean rakRateLimitingDisabled = Boolean.parseBoolean(System.getProperty(
-                "Geyser.RakRateLimitingDisabled",
-                Boolean.toString(geyser.config().advanced().bedrock().useWaterdogpeForwarding())
-        ));
-        TranslatorServerInitializer serverInitializer = new TranslatorServerInitializer(geyser, rakSendCookie);
-
-        final ServerBootstrap bootstrap = new ServerBootstrap()
-                .channelFactory(RakChannelFactory.server(TRANSPORT.datagramChannelClass()))
-                .group(group, childGroup)
-                .option(RakChannelOption.RAK_HANDLE_PING, true)
-                .option(RakChannelOption.RAK_MAX_MTU, geyser.config().advanced().bedrock().mtu())
-                .option(RakChannelOption.RAK_PACKET_LIMIT, rakRateLimitingDisabled ? 0 : rakPacketLimit)
-                .option(RakChannelOption.RAK_GLOBAL_PACKET_LIMIT, rakGlobalPacketLimit)
-                .option(RakChannelOption.RAK_SERVER_COOKIE_MODE,
-                        rakSendCookie ? RakServerCookieMode.ACTIVE : RakServerCookieMode.INVALID)
-                .option(RakChannelOption.RAK_PROXY_PROTOCOL,
-                        geyser.config().advanced().bedrock().useHaproxyProtocol())
-                .option(RakChannelOption.RAK_THROTTLE,
-                        rakRateLimitingDisabled ? null : new DefaultRakServerThrottle(maxConnectionsPerAddress, 4_000, 3))
-                .childHandler(serverInitializer);
-
-        Bootstraps.setupBootstrap(bootstrap, TRANSPORT);
-
-        final Field field = RaknetServer.class.getDeclaredField("bootstrapFutures");
-        field.setAccessible(true);
-
-        final GeyserConfig config = geyser.config();
-        final ChannelFuture[] futures = (ChannelFuture[]) field.get(geyser.getGeyserServer());
-        for (int i = 0; i < futures.length; i++) {
-            ChannelFuture future = bootstrap.bind(new InetSocketAddress(config.bedrock().address(), config.bedrock().raknetPort()));
-            modifyHandlers(future);
-            futures[i] = future;
-        }
-
-        Bootstraps.allOf(futures).join();
-
-        final Field groupField = RaknetServer.class.getDeclaredField("group");
-        groupField.setAccessible(true);
-        groupField.set(geyser.getGeyserServer(), group);
-
-        final Field childGroupField = RaknetServer.class.getDeclaredField("childGroup");
-        childGroupField.setAccessible(true);
-        childGroupField.set(geyser.getGeyserServer(), childGroup);
-
-        final Field playerGroupField = RaknetServer.class.getDeclaredField("playerGroup");
-        playerGroupField.setAccessible(true);
-        playerGroupField.set(geyser.getGeyserServer(), serverInitializer.getEventLoopGroup());
+        TRANSLATION_READY = true;
     }
 
-    private void modifyHandlers(ChannelFuture future) {
-        future.addListener((ChannelFutureListener) result -> {
-            if (!result.isSuccess()) {
-                LOGGER.warning("Not modifying handlers due to exception: " + result.cause());
-                return;
-            }
-
-            Channel channel = result.channel();
-            channel.pipeline()
-                    .addBefore(RakServerOfflineHandler.NAME, RakConnectionRequestHandler.NAME,
-                            new RakConnectionRequestHandler(GeyserImpl.getInstance().getGeyserServer()))
-                    .addAfter(RakServerOfflineHandler.NAME, RakPingHandler.NAME,
-                            new RakPingHandler(new BedrockPingHandler(GeyserImpl.getInstance())));
-        });
-    }
-
-    private int positivePropOrDefault(String property, int defaultValue) {
-        String value = System.getProperty(property);
-        try {
-            int parsed = value != null ? Integer.parseInt(value) : defaultValue;
-
-            if (parsed < 1) {
-                GeyserImpl.getInstance().getLogger().warning(
-                        "Non-postive integer value for " + property + ": " + value + ". Using default value: " + defaultValue
-                );
-                return defaultValue;
-            }
-
-            return parsed;
-        } catch (NumberFormatException e) {
-            GeyserImpl.getInstance().getLogger().warning(
-                    "Invalid integer value for " + property + ": " + value + ". Using default value: " + defaultValue
-            );
-            return defaultValue;
+    /** Session hook callback; see {@link GeyserServerInitializerTransformer}. */
+    @Override
+    public void accept(Object bedrockServerSession) {
+        if (TRANSLATION_READY) {
+            SessionInstaller.install(bedrockServerSession);
         }
     }
 
     private BedrockCodec resolveBridgeCodec() {
-        return oxy.geyser.reversion.util.BridgeCodecSelector.select(
-                DuplicatedProtocolInfo.getPacketCodecs(), protocol -> GameProtocol.getBedrockCodec(protocol) != null);
+        return BridgeCodecSelector.select(DuplicatedProtocolInfo.getPacketCodecs(),
+                protocol -> GameProtocol.getBedrockCodec(protocol) != null,
+                protocol -> ProtocolInfo.getPacketCodec(protocol) != null);
     }
-
 }

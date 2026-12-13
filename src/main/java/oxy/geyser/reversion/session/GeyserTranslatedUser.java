@@ -14,6 +14,7 @@ import org.geysermc.geyser.registry.Registries;
 import org.geysermc.geyser.session.GeyserSession;
 import oxy.geyser.reversion.DuplicatedProtocolInfo;
 import oxy.geyser.reversion.GeyserReversion;
+import oxy.geyser.reversion.util.CodecUtil;
 
 import java.util.Objects;
 
@@ -28,6 +29,8 @@ public class GeyserTranslatedUser extends SpecialOuranosSession {
     private final BedrockCodecHelper cloudburstServerCodecHelper;
 
     private boolean authenticated;
+
+    private final oxy.geyser.reversion.util.TranslationFailures failures = new oxy.geyser.reversion.util.TranslationFailures();
 
     public void setAuthenticated(boolean authenticated) {
         if (this.authenticated == authenticated) {
@@ -63,6 +66,12 @@ public class GeyserTranslatedUser extends SpecialOuranosSession {
             }
         });
         this.cloudburstServerCodecHelper.setBlockDefinitions(this.cloudburstClientCodecHelper.getBlockDefinitions());
+
+        // Internal re-encoding only: the network codec keeps Geyser's own limits for untrusted input.
+        this.cloudburstClientCodecHelper.setEncodingSettings(CodecUtil.INTERNAL);
+        this.cloudburstServerCodecHelper.setEncodingSettings(CodecUtil.INTERNAL);
+        this.getClientCodecHelper().setEncodingSettings(CodecUtil.INTERNAL_OURANOS);
+        this.getServerCodecHelper().setEncodingSettings(CodecUtil.INTERNAL_OURANOS);
     }
 
     @Override

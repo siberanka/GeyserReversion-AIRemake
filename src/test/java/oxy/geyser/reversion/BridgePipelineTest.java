@@ -27,7 +27,7 @@ class BridgePipelineTest {
     Stream<DynamicTest> movementCrossesBothShadingBoundaries() {
         return DuplicatedProtocolInfo.getPacketCodecs().stream().filter(c -> c.getProtocolVersion() >= 419)
                 .map(codec -> DynamicTest.dynamicTest("Geyser/Ouranos movement bridge " + codec.getProtocolVersion(), () -> {
-                    var user = new GeyserTranslatedUser(codec.getProtocolVersion(), 1001, null);
+                    var user = new GeyserTranslatedUser(codec.getProtocolVersion(), TestBridge.PROTOCOL, null);
                     var packet = input(); var input = Unpooled.buffer(); var output = Unpooled.buffer();
                     try {
                         user.encodeClient(packet, input);
